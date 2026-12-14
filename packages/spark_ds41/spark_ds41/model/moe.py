@@ -148,10 +148,12 @@ class DeepseekV4MLP(nn.Module):
             self.act_fn = SiluAndMulWithClamp(swiglu_limit)
         else:
             self.act_fn = SiluAndMul()
+        self._lora_1pass = None
 
     def forward(self, x):
         gate_up, _ = self.gate_up_proj(x)
         forward_mxfp8 = getattr(self.act_fn, "forward_mxfp8", None)
+        lora = self._lora_1pass
         if forward_mxfp8 is not None and getattr(
             self.down_proj, "tilelang_mxfp8_input", False
         ):
@@ -160,10 +162,28 @@ class DeepseekV4MLP(nn.Module):
             act_q = forward_mxfp8(gate_up)
             with provide_mxfp8(act_q):
                 out, _ = self.down_proj(act_q.rows)
+            if lora is not None and lora.has_active_w2():
+                lora.apply_w2_mxfp8(
+                    act_q.values,
+                    act_q.scales,
+                    act_q.rows.shape[0],
+                    out,
+                    reduce_results=bool(
+                        getattr(self.down_proj, "reduce_results", False)
+                    ),
+                    tp_size=int(getattr(self.down_proj, "tp_size", 1)),
+                )
             return out.view(*gate_up.shape[:-1], out.shape[-1])
-        x = self.act_fn(gate_up)
-        x, _ = self.down_proj(x)
-        return x
+        act = self.act_fn(gate_up)
+        out, _ = self.down_proj(act)
+        if lora is not None and lora.has_active_w2():
+            lora.apply_w2_bf16(
+                act,
+                out,
+                reduce_results=bool(getattr(self.down_proj, "reduce_results", False)),
+                tp_size=int(getattr(self.down_proj, "tp_size", 1)),
+            )
+        return out
 
 
 def make_deepseek_v4_expert_params_mapping(

@@ -573,5 +573,35 @@ class TileLangWOProjection:
         _block32_gemm(self.b, xq, sf, out, rows)
         return out
 
+    def project_with_lora(
+        self, o: torch.Tensor, out: torch.Tensor, layer_lora
+    ) -> torch.Tensor:
+        """Project WO-A into MXFP8 ``(xq, sf)``, run WO-B into ``out``, and
+        accumulate active 1-pass ``wo_b`` LoRA adapters into ``out`` in place
+        before the caller's single TP ``all_reduce``."""
+        rows = o.shape[0]
+        if not rows:
+            return out
+        if self.a.columns == 0:
+            from . import columns
+
+            columns.zero_(out[:rows])
+            return out
+        scratch = current_preallocated_workspace()
+        partial_specs = self.a.partial_specs(rows)
+        views = _scratch(
+            (
+                *partial_specs,
+                *_activation_specs(rows, self.a.columns, self.b.tilelang_decode_rows),
+            ),
+            scratch,
+        )
+        partials = views[0] if partial_specs else None
+        xq, sf = views[-2], views[-1]
+        self.a(o.view(rows, -1), xq[:rows], sf[:rows], partials)
+        _block32_gemm(self.b, xq, sf, out, rows)
+        layer_lora.apply_wo_b_mxfp8(xq, sf, rows, out)
+        return out
+
 
 __all__ = ["TileLangWOProjection"]

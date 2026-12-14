@@ -10,9 +10,10 @@ configured solely through ``additional_config``).
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 import json
+import math
 import os
 import sys
 from typing import Any
@@ -234,6 +235,175 @@ def get_sink_feature_config(vllm_config: Any = None) -> SinkFeatureConfig:
         threshold=threshold,
         max_retries=max_retries,
     )
+
+
+_ALLOWED_GENERATION_DEFAULTS = frozenset({"temperature", "top_p", "top_k", "min_p"})
+
+
+def validate_generation_defaults(
+    raw: Any, *, source: str = "lora_1pass.generation_defaults"
+) -> dict[str, Any]:
+    """Validate per-alias sampling default overrides."""
+    if raw is None:
+        return {}
+    if isinstance(raw, str):
+        raw_str = raw.strip()
+        if not raw_str:
+            return {}
+        try:
+            raw = json.loads(raw_str)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"{source} is not valid JSON: {raw!r}") from exc
+    if not isinstance(raw, Mapping):
+        raise ValueError(
+            f"{source} must be a mapping, got {type(raw).__name__}"
+        )
+    unknown = sorted(set(raw) - _ALLOWED_GENERATION_DEFAULTS)
+    if unknown:
+        raise ValueError(f"{source} has unsupported keys {unknown}")
+    out: dict[str, Any] = {}
+    for key, val in raw.items():
+        if (
+            isinstance(val, bool)
+            or not isinstance(val, (int, float))
+            or not math.isfinite(val)
+        ):
+            raise ValueError(f"{source}[{key!r}] must be a finite number, got {val!r}")
+        if key == "temperature" and val < 0:
+            raise ValueError(f"{source}['temperature'] must be >= 0, got {val!r}")
+        if key == "top_p" and not (0 < val <= 1):
+            raise ValueError(f"{source}['top_p'] must be in (0, 1], got {val!r}")
+        if key == "min_p" and not (0 <= val <= 1):
+            raise ValueError(f"{source}['min_p'] must be in [0, 1], got {val!r}")
+        if key == "top_k":
+            if not isinstance(val, int) or val < -1 or val == 0:
+                raise ValueError(
+                    f"{source}['top_k'] must be -1 or a positive integer, got {val!r}"
+                )
+        out[str(key)] = val
+    return out
+
+
+@dataclass(frozen=True, slots=True)
+class LoRA1PassAdapterSpec:
+    served_model_name: str
+    path: str
+    scale_override: float | None = None
+    allow_multi_pass_1pass: bool = True
+    generation_defaults: dict[str, Any] = field(default_factory=dict)
+
+
+def _lora_1pass_spec_from_mapping(
+    entry: Mapping[str, Any], index: int
+) -> LoRA1PassAdapterSpec:
+    label = f"lora_1pass.adapters[{index}]"
+    raw_name = entry.get("served_model_name")
+    name = str(raw_name).strip() if isinstance(raw_name, str) else ""
+    if not name:
+        raise ValueError(f"{label}.served_model_name must be a non-empty string")
+    raw_path = entry.get("path")
+    path = str(raw_path).strip() if isinstance(raw_path, str) else ""
+    if not path:
+        raise ValueError(f"{label}.path must be a non-empty string")
+    raw_scale = (
+        entry["scale_override"]
+        if "scale_override" in entry and entry["scale_override"] is not None
+        else entry.get("scale")
+    )
+    scale_override: float | None = None
+    if raw_scale is not None:
+        if (
+            isinstance(raw_scale, bool)
+            or not isinstance(raw_scale, (int, float))
+            or not math.isfinite(raw_scale)
+            or float(raw_scale) <= 0.0
+        ):
+            raise ValueError(
+                f"{label}.scale must be a positive finite number, got {raw_scale!r}"
+            )
+        scale_override = float(raw_scale)
+    allow_multi = _parse_bool(entry.get("allow_multi_pass_1pass"), True)
+    gen_defaults = validate_generation_defaults(
+        entry.get("generation_defaults"),
+        source=f"{label}.generation_defaults",
+    )
+    return LoRA1PassAdapterSpec(
+        served_model_name=name,
+        path=path,
+        scale_override=scale_override,
+        allow_multi_pass_1pass=allow_multi,
+        generation_defaults=gen_defaults,
+    )
+
+
+def _parse_lora_1pass_config(raw: Any) -> tuple[LoRA1PassAdapterSpec, ...]:
+    if raw is None or raw is False:
+        return ()
+    if isinstance(raw, str):
+        raw_str = raw.strip()
+        if not raw_str:
+            return ()
+        try:
+            raw = json.loads(raw_str)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"lora_1pass config is not valid JSON: {raw!r}"
+            ) from exc
+    entries: Sequence[Any]
+    if isinstance(raw, Mapping):
+        if not raw:
+            return ()
+        if "adapters" in raw:
+            adapters_val = raw["adapters"]
+            if adapters_val is None:
+                return ()
+            if not isinstance(adapters_val, Sequence) or isinstance(
+                adapters_val, (str, bytes)
+            ):
+                raise ValueError("lora_1pass.adapters must be a list of adapter specs")
+            entries = adapters_val
+        elif "served_model_name" in raw or "path" in raw:
+            entries = (raw,)
+        else:
+            raise ValueError(
+                "lora_1pass mapping must contain 'adapters' (or single-adapter "
+                "'served_model_name' and 'path')"
+            )
+    elif isinstance(raw, Sequence) and not isinstance(raw, (str, bytes)):
+        entries = raw
+    else:
+        raise ValueError(
+            f"lora_1pass must be a mapping or list, got {type(raw).__name__}"
+        )
+
+    specs: list[LoRA1PassAdapterSpec] = []
+    seen_names: set[str] = set()
+    for idx, item in enumerate(entries):
+        if not isinstance(item, Mapping):
+            raise ValueError(
+                f"lora_1pass.adapters[{idx}] must be a mapping, got {type(item).__name__}"
+            )
+        spec = _lora_1pass_spec_from_mapping(item, idx)
+        if spec.served_model_name in seen_names:
+            raise ValueError(
+                f"lora_1pass defines duplicate served_model_name {spec.served_model_name!r}"
+            )
+        seen_names.add(spec.served_model_name)
+        specs.append(spec)
+    return tuple(specs)
+
+
+def get_lora_1pass_adapters(
+    vllm_config: Any = None,
+) -> tuple[LoRA1PassAdapterSpec, ...]:
+    """Return configured 1-pass LoRA adapters in deterministic 1..K slot order."""
+    add_cfg = get_additional_config(vllm_config)
+    if "lora_1pass" in add_cfg:
+        return _parse_lora_1pass_config(add_cfg["lora_1pass"])
+    env_raw = os.environ.get("VLLM_DS41_LORA_1PASS", "").strip()
+    if env_raw:
+        return _parse_lora_1pass_config(env_raw)
+    return ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -469,7 +639,14 @@ def provenance_fingerprint(vllm_config: Any = None) -> str:
         return ""
     relevant = {
         k: add_cfg[k]
-        for k in ("ced", "dead_rows_tau", "l2_prefetch", "expert_offload", "sink")
+        for k in (
+            "ced",
+            "dead_rows_tau",
+            "l2_prefetch",
+            "expert_offload",
+            "sink",
+            "lora_1pass",
+        )
         if k in add_cfg
     }
     if not relevant:
@@ -479,6 +656,7 @@ def provenance_fingerprint(vllm_config: Any = None) -> str:
 
 __all__ = [
     "ExpertOffloadConfig",
+    "LoRA1PassAdapterSpec",
     "SchedulerFeatureConfig",
     "SinkFeatureConfig",
     "ced_prefix_extend_enabled",
@@ -489,9 +667,11 @@ __all__ = [
     "get_display_carveout_weights",
     "get_expert_offload_config",
     "get_late_admission_layer",
+    "get_lora_1pass_adapters",
     "get_pp_sparknet_p2p",
     "get_roce_aux_efficiency_cores",
     "get_scheduler_features",
     "get_sink_feature_config",
     "provenance_fingerprint",
+    "validate_generation_defaults",
 ]

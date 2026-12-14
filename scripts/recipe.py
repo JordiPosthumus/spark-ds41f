@@ -82,9 +82,26 @@ STEER_GEN_DEFAULTS = "WEIGHTLESS_STEER_GENERATION_DEFAULTS"
 GLP_GEN_DEFAULT_KEYS = frozenset({"temperature", "top_p", "top_k", "min_p"})
 GLP_HUB = "{home}/.cache/huggingface/hub"
 GLP_KEYS = ("served_model_name", "repo", "revision", "file", "sha256")
+LORA_1PASS_HUB_TARGET = "/lora-hub"
+LORA_1PASS_MOUNT_PREFIX = "/lora_1pass/"
+LORA_1PASS_ENV = "VLLM_DS41_LORA_1PASS"
+LORA_1PASS_ADAPTER_KEYS = frozenset({
+    "served_model_name",
+    "repo",
+    "revision",
+    "subdir",
+    "sha256",
+    "files",
+    "host_path",
+    "container_path",
+    "path",
+    "scale",
+    "allow_multi_pass_1pass",
+    "generation_defaults",
+})
 SIZING_KEYS = ("max_model_len", "max_num_seqs", "max_num_batched_tokens", "kv_cache_memory_bytes",
                "prefix_cache_retention_interval")
-TYPED_FEATURE_KEYS = ("ced", "scheduler", "l2_prefetch", "expert_offload", "pipeline_parallel", "sink")
+TYPED_FEATURE_KEYS = ("ced", "scheduler", "l2_prefetch", "expert_offload", "pipeline_parallel", "sink", "lora_1pass")
 # Keys a shape may set beside its sizing; anything else belongs to every shape.
 SHAPE_KEYS = {"extends", "nodes", "pipeline_parallel_size", "nodes_config", "fabric", "sizing",
               "cudagraph_mode", "speculative", "environment", "host", "engram_on_disk",
@@ -365,6 +382,290 @@ def without_glp(cluster: dict) -> dict:
     glp = result.pop("glp", None)
     if glp:
         _with_glp(result, previous=glp)
+    return result
+
+
+def _lora_1pass_entries(block: object) -> list[dict]:
+    if not block:
+        return []
+    if isinstance(block, list):
+        entries = block
+    elif isinstance(block, dict):
+        if "adapters" in block:
+            raw = block["adapters"]
+            if raw is None:
+                return []
+            if not isinstance(raw, list):
+                raise SystemExit("lora_1pass.adapters must be a list of adapter objects")
+            entries = raw
+        else:
+            unknown_top = set(block) - LORA_1PASS_ADAPTER_KEYS
+            if unknown_top:
+                raise SystemExit(
+                    f"lora_1pass must hold 'adapters' (or single-adapter keys), got {', '.join(sorted(unknown_top))}"
+                )
+            entries = [block]
+    else:
+        raise SystemExit("lora_1pass must be an object or list")
+    for idx, entry in enumerate(entries):
+        if not isinstance(entry, dict):
+            raise SystemExit(f"lora_1pass.adapters[{idx}] must be an object")
+    return list(entries)
+
+
+def _slugify_adapter_name(name: str, index: int) -> str:
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", name).strip("-") or "adapter"
+    return f"{index}-{slug}"
+
+
+def _validate_generation_defaults_block(gen_defaults: object, prefix: str) -> dict[str, object]:
+    if not isinstance(gen_defaults, dict):
+        raise SystemExit(f"{prefix} generation_defaults must be an object")
+    unknown = sorted(set(gen_defaults) - GLP_GEN_DEFAULT_KEYS)
+    if unknown:
+        raise SystemExit(f"{prefix} generation_defaults has unsupported keys: {', '.join(unknown)}")
+    for key, value in gen_defaults.items():
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+            raise SystemExit(f"{prefix} generation_defaults.{key} must be a finite number, got {value!r}")
+        if key == "temperature" and value < 0:
+            raise SystemExit(f"{prefix} generation_defaults.temperature must be >= 0, got {value!r}")
+        if key == "top_p" and not (0 < value <= 1):
+            raise SystemExit(f"{prefix} generation_defaults.top_p must be in (0, 1], got {value!r}")
+        if key == "min_p" and not (0 <= value <= 1):
+            raise SystemExit(f"{prefix} generation_defaults.min_p must be in [0, 1], got {value!r}")
+        if key == "top_k" and (isinstance(value, bool) or not isinstance(value, int) or value < -1 or value == 0):
+            raise SystemExit(f"{prefix} generation_defaults.top_k must be -1 or a positive integer, got {value!r}")
+    return dict(gen_defaults)
+
+
+def lora_1pass_host_dir(entry: dict) -> str | None:
+    """Host snapshot/directory path (``{home}`` unexpanded) for one ``lora_1pass`` entry."""
+    if entry.get("repo"):
+        owner_repo = str(entry["repo"])
+        if "/" not in owner_repo:
+            raise SystemExit(f"lora_1pass repo {owner_repo!r} must be <owner>/<name>")
+        owner, name = owner_repo.split("/", 1)
+        rev = str(entry.get("revision", ""))
+        base = f"{GLP_HUB}/models--{owner}--{name}/snapshots/{rev}"
+        subdir = str(entry.get("subdir", "") or "").strip("/")
+        return f"{base}/{subdir}" if subdir else base
+    if entry.get("host_path"):
+        return str(entry["host_path"])
+    return None
+
+
+def lora_1pass_files(cluster: dict) -> list[tuple[str, str, dict[str, str]]]:
+    """Return ``[(served_model_name, host_dir, {rel_file: sha256}), ...]`` for host/hub-backed adapters."""
+    out: list[tuple[str, str, dict[str, str]]] = []
+    for entry in _lora_1pass_entries(cluster.get("lora_1pass")):
+        hdir = lora_1pass_host_dir(entry)
+        if hdir is None:
+            continue
+        files: dict[str, str] = {}
+        if isinstance(entry.get("files"), dict):
+            files.update({str(k): str(v) for k, v in entry["files"].items()})
+        elif entry.get("sha256"):
+            files["lora.safetensors"] = str(entry["sha256"])
+        out.append((str(entry["served_model_name"]), hdir, files))
+    return out
+
+
+def lora_1pass_downloads(cluster: dict) -> list[str]:
+    """Return ``hf download`` commands for hub-backed ``lora_1pass`` adapters."""
+    cmds: list[str] = []
+    for entry in _lora_1pass_entries(cluster.get("lora_1pass")):
+        if not entry.get("repo"):
+            continue
+        cmd = ["hf", "download", str(entry["repo"]), "--revision", str(entry["revision"])]
+        subdir = str(entry.get("subdir", "") or "").strip("/")
+        if isinstance(entry.get("files"), dict) and entry["files"]:
+            for rel in entry["files"]:
+                target = f"{subdir}/{rel}" if subdir else str(rel)
+                cmds.append(shlex.join(["hf", "download", str(entry["repo"]), target, "--revision", str(entry["revision"])]))
+        else:
+            cmds.append(shlex.join(cmd))
+    return cmds
+
+
+def _validate_and_resolve_lora_1pass(
+    cluster: dict,
+) -> tuple[list[dict[str, object]], list[list[str]], list[str]]:
+    """Validate ``cluster['lora_1pass']`` and compute rendered ``additional_config``
+    specs, extra read-only container mounts, and served model names."""
+    entries = _lora_1pass_entries(cluster.get("lora_1pass"))
+    if not entries:
+        return [], [], []
+    existing_mounts = cluster.get("container", {}).get("mounts", [])
+    hub_mounted_at_hub = any(
+        len(m) >= 2 and m[0] == GLP_HUB and m[1] == "/hub"
+        for m in existing_mounts
+    )
+    need_lora_hub_mount = False
+    extra_mounts: list[list[str]] = []
+    rendered_specs: list[dict[str, object]] = []
+    served_names: list[str] = []
+    seen_names: set[str] = set()
+
+    for idx, entry in enumerate(entries):
+        prefix = f"lora_1pass.adapters[{idx}]"
+        unknown = sorted(set(entry) - LORA_1PASS_ADAPTER_KEYS)
+        if unknown:
+            raise SystemExit(f"{prefix} has unsupported keys: {', '.join(unknown)}")
+        name = entry.get("served_model_name")
+        if not isinstance(name, str) or not name.strip():
+            raise SystemExit(f"{prefix}.served_model_name must be a non-empty string")
+        name = name.strip()
+        if name in seen_names:
+            raise SystemExit(f"lora_1pass defines duplicate served_model_name {name!r}")
+        seen_names.add(name)
+        served_names.append(name)
+
+        has_repo = bool(entry.get("repo"))
+        has_host = bool(entry.get("host_path"))
+        container_raw = entry.get("container_path") or entry.get("path")
+        has_container = bool(container_raw)
+        sources_count = int(has_repo) + int(has_host) + int(has_container)
+        if sources_count != 1:
+            raise SystemExit(
+                f"{prefix} must set exactly one of repo (+ revision), host_path, or container_path"
+            )
+
+        if has_repo:
+            repo = entry.get("repo")
+            revision = entry.get("revision")
+            if not isinstance(repo, str) or not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
+                raise SystemExit(f"{prefix}.repo is {repo!r}, expected <owner>/<name>")
+            if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{40}", revision):
+                raise SystemExit(f"{prefix}.revision is {revision!r}, expected 40-char commit SHA")
+            subdir = entry.get("subdir", "")
+            if subdir is not None and (not isinstance(subdir, str) or ".." in subdir.split("/")):
+                raise SystemExit(f"{prefix}.subdir is invalid: {subdir!r}")
+            subdir_clean = str(subdir or "").strip("/")
+            owner, repo_name = repo.split("/", 1)
+            hub_root = "/hub" if hub_mounted_at_hub else LORA_1PASS_HUB_TARGET
+            if not hub_mounted_at_hub:
+                need_lora_hub_mount = True
+            container_path = f"{hub_root}/models--{owner}--{repo_name}/snapshots/{revision}"
+            if subdir_clean:
+                container_path = f"{container_path}/{subdir_clean}"
+        elif has_host:
+            host_dir = entry.get("host_path")
+            if not isinstance(host_dir, str) or not host_dir.strip():
+                raise SystemExit(f"{prefix}.host_path must be a non-empty path string")
+            container_path = f"{LORA_1PASS_MOUNT_PREFIX}{_slugify_adapter_name(name, idx)}"
+            extra_mounts.append([host_dir.strip(), container_path, "ro"])
+        else:
+            if not isinstance(container_raw, str) or not container_raw.startswith("/"):
+                raise SystemExit(
+                    f"{prefix}.container_path must be an absolute container path, got {container_raw!r}"
+                )
+            container_path = container_raw.strip()
+
+        if "sha256" in entry and entry["sha256"] is not None:
+            sha = entry["sha256"]
+            if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
+                raise SystemExit(f"{prefix}.sha256 must be a 64-hex digest, got {sha!r}")
+        if "files" in entry and entry["files"] is not None:
+            files_map = entry["files"]
+            if not isinstance(files_map, dict) or not files_map:
+                raise SystemExit(f"{prefix}.files must be a non-empty { '{rel_path: sha256}' } object")
+            for rel_k, sha_v in files_map.items():
+                if not isinstance(rel_k, str) or not rel_k.strip() or ".." in rel_k.split("/"):
+                    raise SystemExit(f"{prefix}.files key {rel_k!r} is not a relative file path")
+                if not isinstance(sha_v, str) or not re.fullmatch(r"[0-9a-f]{64}", sha_v):
+                    raise SystemExit(f"{prefix}.files[{rel_k!r}] must be a 64-hex sha256, got {sha_v!r}")
+
+        spec_out: dict[str, object] = {
+            "served_model_name": name,
+            "path": container_path,
+        }
+        if "scale" in entry and entry["scale"] is not None:
+            scale = entry["scale"]
+            if not _is_finite_number(scale) or float(scale) <= 0.0:
+                raise SystemExit(f"{prefix}.scale must be a positive finite number, got {scale!r}")
+            spec_out["scale"] = float(scale)
+        if "allow_multi_pass_1pass" in entry and entry["allow_multi_pass_1pass"] is not None:
+            allow_mp = entry["allow_multi_pass_1pass"]
+            if not isinstance(allow_mp, bool):
+                raise SystemExit(f"{prefix}.allow_multi_pass_1pass must be true or false")
+            spec_out["allow_multi_pass_1pass"] = allow_mp
+        if "generation_defaults" in entry and entry["generation_defaults"] is not None:
+            gen_out = _validate_generation_defaults_block(entry["generation_defaults"], prefix)
+            if gen_out:
+                spec_out["generation_defaults"] = gen_out
+        rendered_specs.append(spec_out)
+
+    if need_lora_hub_mount:
+        extra_mounts.insert(0, [GLP_HUB, LORA_1PASS_HUB_TARGET, "ro"])
+    return rendered_specs, extra_mounts, served_names
+
+
+def _with_lora_1pass(cluster: dict, previous: object = None) -> None:
+    """Render ``lora_1pass`` adapter aliases into ``--served-model-name`` and read-only
+    container mounts, after stripping what ``previous`` rendered."""
+    args = cluster["serve_args"]
+    mounts = cluster["container"].setdefault("mounts", [])
+    if previous:
+        prev_names = {
+            str(item.get("served_model_name", "")).strip()
+            for item in _lora_1pass_entries(previous)
+            if isinstance(item, dict)
+        }
+        for pname in prev_names:
+            if pname and pname in args:
+                args.remove(pname)
+        mounts[:] = [
+            mount
+            for mount in mounts
+            if not (
+                len(mount) >= 2
+                and (
+                    mount[1] == LORA_1PASS_HUB_TARGET
+                    or str(mount[1]).startswith(LORA_1PASS_MOUNT_PREFIX)
+                )
+            )
+        ]
+
+    if not cluster.get("lora_1pass"):
+        return
+    if "--served-model-name" not in args:
+        raise SystemExit(
+            "lora_1pass needs --served-model-name in serve_args: the stock name it serves beside"
+        )
+    if any(
+        len(mount) >= 2
+        and (
+            mount[1] == LORA_1PASS_HUB_TARGET
+            or str(mount[1]).startswith(LORA_1PASS_MOUNT_PREFIX)
+        )
+        for mount in mounts
+    ):
+        raise SystemExit(
+            f"lora_1pass manages {LORA_1PASS_HUB_TARGET} and {LORA_1PASS_MOUNT_PREFIX}* mounts; "
+            "a profile does not set them itself"
+        )
+    _, extra_mounts, served_names = _validate_and_resolve_lora_1pass(cluster)
+    at = args.index("--served-model-name") + 1
+    existing_served: list[str] = []
+    while at < len(args) and not args[at].startswith("--"):
+        existing_served.append(args[at])
+        at += 1
+    collisions = sorted(set(existing_served) & set(served_names))
+    if collisions:
+        raise SystemExit(
+            f"lora_1pass served_model_name collides with existing --served-model-name: {', '.join(collisions)}"
+        )
+    args[at:at] = served_names
+    mounts.extend(extra_mounts)
+
+
+def without_lora_1pass(cluster: dict) -> dict:
+    """Copy of ``cluster`` without ``lora_1pass`` served aliases, mounts, or additional_config entry."""
+    result = copy.deepcopy(cluster)
+    prev = result.pop("lora_1pass", None)
+    if prev:
+        _with_lora_1pass(result, previous=prev)
+        _with_additional_config(result, had_managed_additional=True)
     return result
 
 
@@ -707,6 +1008,11 @@ def _with_additional_config(
             "VLLM_SINK_DETECTOR_THRESHOLD",
             "VLLM_SINK_REJECTION_MAX_RETRIES",
         ))
+    if "lora_1pass" in cluster and cluster["lora_1pass"] is not None:
+        lora_specs, _, _ = _validate_and_resolve_lora_1pass(cluster)
+        if lora_specs:
+            additional["lora_1pass"] = {"adapters": lora_specs}
+        forbidden_env.add(LORA_1PASS_ENV)
 
     host = cluster.get("host")
     if isinstance(host, dict):
@@ -890,8 +1196,11 @@ def resolve(recipe: dict, name: str) -> dict:
         if feature_key in shape:
             shape_val = shape[feature_key]
             base_val = cluster.get(feature_key)
-            if feature_key == "sink" and shape_val is None:
-                cluster.pop("sink", None)
+            if feature_key in ("sink", "lora_1pass") and shape_val is None:
+                cluster.pop(feature_key, None)
+                continue
+            if feature_key == "lora_1pass":
+                cluster[feature_key] = copy.deepcopy(shape_val)
                 continue
             if feature_key == "l2_prefetch" and base_val is True and isinstance(shape_val, dict):
                 base_val = {"enabled": True}
@@ -942,6 +1251,8 @@ def resolve(recipe: dict, name: str) -> dict:
         _with_generation_defaults(cluster)
     if "glp" in recipe:
         _with_glp(cluster)
+    if cluster.get("lora_1pass"):
+        _with_lora_1pass(cluster)
     _with_additional_config(cluster, dead_rows_tau=effective_tau)
     return cluster
 
@@ -989,6 +1300,11 @@ def overlay(arm: dict, base: dict) -> dict:
     sets = arm.get("set", {})
     if "sink" in sets and sets["sink"] is None:
         cluster.pop("sink", None)
+    if "lora_1pass" in sets:
+        if sets["lora_1pass"] is None:
+            cluster.pop("lora_1pass", None)
+        else:
+            cluster["lora_1pass"] = copy.deepcopy(sets["lora_1pass"])
     if "models" in cluster and ("model" in sets or "mounts" in sets.get("container", {})):
         # The arm serves its model (another of the recipe's, or the one it extends)
         # whatever mounts it lists: a mount list replaces the base's, which held the
@@ -1070,6 +1386,8 @@ def overlay(arm: dict, base: dict) -> dict:
         # Rendered again whatever the arm changed: a serve_args or mount list it sets
         # replaces the base's, which held the rendering.
         _with_glp(cluster, previous=base.get("glp"))
+    if base.get("lora_1pass") or cluster.get("lora_1pass"):
+        _with_lora_1pass(cluster, previous=base.get("lora_1pass"))
     if had_managed_additional or _has_typed_features(cluster) or overlay_tau is not _KEEP_TAU:
         _with_additional_config(
             cluster,

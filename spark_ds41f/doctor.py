@@ -648,6 +648,7 @@ def local_doctor(cluster: dict, nodes: dict, upstreams: dict) -> list[str]:
         elif sha256(candidate) != wanted:
             problems.append(f"deployment artifact differs from manifest: {relative}")
     problems.extend(glp_problems(cluster))
+    problems.extend(lora_1pass_problems(cluster))
     problems.extend(tracked_secret_problems())
     return problems
 

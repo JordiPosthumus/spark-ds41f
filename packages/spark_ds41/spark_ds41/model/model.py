@@ -5,6 +5,7 @@ import inspect
 import json
 import typing
 from collections.abc import Callable, Iterable
+from contextlib import nullcontext
 from itertools import islice
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,6 +20,7 @@ from vllm.distributed import (
     get_pp_group,
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
+    get_tp_group,
 )
 from vllm.forward_context import get_forward_context, is_forward_context_available
 from vllm.logger import init_logger
@@ -66,6 +68,7 @@ from spark_ds41.model.ced import ced_decoder_start, gather_rows, gather_sp_rows,
 from spark_ds41.model.engram import Engram, EngramLayout, NgramHashState
 from spark_ds41.engram_rows import host_hash
 from spark_ds41.model.glp import glp_steering
+from spark_ds41.model.lora_1pass import create_lora_1pass_runtime
 
 if typing.TYPE_CHECKING:
     pass
@@ -255,6 +258,7 @@ class DeepseekV4DecoderLayer(nn.Module):
             ),
             requires_grad=False,
         )
+        self._lora_1pass = None
 
     def declare_kernels(self) -> None:
         """Declare the MoE router's kernels (a router is not a module) and the MXFP8
@@ -423,6 +427,10 @@ class DeepseekV4DecoderLayer(nn.Module):
         if (
             ced_indices is None
             and sp_rows is None
+            and (
+                self._lora_1pass is None
+                or not self._lora_1pass.should_launch_wqa_wkv()
+            )
             and isinstance(self.attn, DeepseekV4Attention)
             and self.attn.compressor is None
             and self.attn.indexer is None
@@ -795,6 +803,13 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             config.hc_mult,
             vllm_config.scheduler_config.max_num_batched_tokens,
         )
+        self.lora_1pass = create_lora_1pass_runtime(
+            vllm_config,
+            num_layers=config.num_hidden_layers,
+            hidden_size=config.hidden_size,
+            hc_mult=config.hc_mult,
+            max_tokens=vllm_config.scheduler_config.max_num_batched_tokens,
+        )
         # A captured forward's outputs, written in place: the hidden states and one
         # row block per auxiliary layer (set with them), for the CUDA graph sizes.
         # The graph manager adopts them rather than copying every replay's outputs.
@@ -1014,6 +1029,26 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         layers = list(islice(self.layers, self.start_layer, self.end_layer))
         self._l2pf_ready = build_l2_prefetch_plans(layers, self.start_layer)
 
+    def bind_lora_1pass_weights(self) -> None:
+        if self.lora_1pass is None:
+            return
+        tp_rank = get_tensor_model_parallel_rank()
+        tp_size = get_tensor_model_parallel_world_size()
+        if tp_size > 1 and torch.distributed.is_initialized():
+            tp_group = get_tp_group().cpu_group
+            gathered: list[typing.Any] = [None] * tp_size
+            torch.distributed.all_gather_object(
+                gathered, self.lora_1pass.adapter_digests, group=tp_group
+            )
+            for peer, peer_digests in enumerate(gathered):
+                if peer_digests != self.lora_1pass.adapter_digests:
+                    raise RuntimeError(
+                        f"1-pass LoRA adapter mismatch across TP ranks: "
+                        f"rank {tp_rank} has {self.lora_1pass.adapter_digests!r}, "
+                        f"rank {peer} has {peer_digests!r}"
+                    )
+        self.lora_1pass.bind_to_model(self, tp_rank=tp_rank, tp_size=tp_size)
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -1108,6 +1143,12 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             steer_rows = self.glp.step_rows(full_num_tokens)
             if sp is not None:
                 steer_rows = sp.local_slice(steer_rows)
+        lora_1pass = getattr(self, "lora_1pass", None)
+        lora_rows: torch.Tensor | None = None
+        if lora_1pass is not None and lora_1pass.local_layers:
+            lora_rows = lora_1pass.step_rows(full_num_tokens)
+            if sp is not None:
+                lora_rows = sp.local_slice(lora_rows)
 
         residual, post_mix, res_mix = None, None, None
         pre_mix: torch.Tensor | None = None
@@ -1132,6 +1173,10 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
             if steer_rows is not None:
                 steer_rows = gather_rows(
                     self.glp.step_rows(full_num_tokens), ced_indices
+                )
+            if lora_rows is not None:
+                lora_rows = gather_rows(
+                    lora_1pass.step_rows(full_num_tokens), ced_indices
                 )
             decoder_compacted = True
         aux_hidden_states: list[torch.Tensor] = []
@@ -1182,9 +1227,15 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         )
         if suppress_l2pf:
             l2_prefetch.maybe_reset_persisting_l2(full_num_tokens)
+        lora_ctx = (
+            lora_1pass.use_step_rows(lora_rows)
+            if lora_1pass is not None and lora_rows is not None
+            else nullcontext()
+        )
         with (
             kernels.async_sinkhorn(use_async_sinkhorn),
             l2_prefetch.suppress_for_step(suppress_l2pf),
+            lora_ctx,
         ):
             layer = None
             for idx, layer in enumerate(
@@ -1210,6 +1261,24 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                         for t in (hidden_states, residual, post_mix, res_mix, pre_mix)
                     )
                     sp = None
+                if (
+                    sp is not None
+                    and lora_1pass is not None
+                    and idx in lora_1pass.covered_layers
+                    and lora_1pass.is_step_active()
+                ):
+                    if residual is not None and residual.is_cuda:
+                        kernels.wait_sinkhorn(residual.device)
+                    hidden_states, residual, post_mix, res_mix, pre_mix = (
+                        None if t is None else sp.gather(t)
+                        for t in (hidden_states, residual, post_mix, res_mix, pre_mix)
+                    )
+                    if steer_rows is not None:
+                        steer_rows = self.glp.step_rows(full_num_tokens)
+                    if lora_rows is not None:
+                        lora_rows = lora_1pass.step_rows(full_num_tokens)
+                        lora_1pass.set_bound_rows(lora_rows)
+                    sp = None
                 ced_positions = (
                     gather_rows(positions, boundary_indices)
                     if boundary_indices is not None and not boundary_encoder_only
@@ -1226,6 +1295,11 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                     steer_rows = gather_rows(
                         self.glp.step_rows(full_num_tokens), boundary_indices
                     )
+                if boundary_indices is not None and lora_rows is not None:
+                    lora_rows = gather_rows(
+                        lora_1pass.step_rows(full_num_tokens), boundary_indices
+                    )
+                    lora_1pass.set_bound_rows(lora_rows)
                 carry = [residual, res_mix, post_mix, pre_mix, hidden_states]
                 hidden_states = pre_mix = post_mix = res_mix = residual = None
                 hidden_states, residual, post_mix, res_mix, pre_mix = layer(
@@ -2172,4 +2246,5 @@ class DeepseekV41LLMForCausalLM(UpstreamDeepseekV41LLMForCausalLM):
                 module.trim_padded_moe()
             if isinstance(module, Engram):
                 module.process_weights_after_loading()
+        self.model.bind_lora_1pass_weights()
         self.model.finalize_expert_slot_cache()

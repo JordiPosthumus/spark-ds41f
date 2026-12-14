@@ -579,6 +579,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
         )
         self.q_norm = kernels.rms_norm(hf.q_lora_rank, hf.rms_norm_eps)
         self.kv_norm = kernels.rms_norm(512, hf.rms_norm_eps)
+        self._lora_1pass = None
         self.wq_b = ColumnParallelLinear(
             hf.q_lora_rank,
             hf.num_attention_heads * 512,
@@ -1675,6 +1676,10 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                 # packing, local index weights) runs on this rank's rows; only the
                 # MXFP8 q cast and SWA records are gathered.
                 qr_kv, _ = self.fused_wqa_wkv(hidden_states)
+                if self._lora_1pass is not None:
+                    self._lora_1pass.apply_wqa_wkv(
+                        hidden_states, qr_kv, self.q_lora_rank
+                    )
                 (
                     front,
                     qr,
@@ -1713,6 +1718,10 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                 with kernels.mxfp8_inputs(gathered):
                     qr_kv, _ = self.fused_wqa_wkv(hidden_states)
                 del gathered
+                if self._lora_1pass is not None:
+                    self._lora_1pass.apply_wqa_wkv(
+                        hidden_states, qr_kv, self.q_lora_rank
+                    )
                 hidden_states = None
                 if getattr(self, "n_local_heads", 1) > 0:
                     qr, kv = qr_kv.split((self.q_lora_rank, 512), dim=-1)
@@ -1733,6 +1742,10 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
             with kernels.mxfp8_inputs(gathered):
                 qr_kv, _ = self.fused_wqa_wkv(hidden_states)
             del gathered
+            if self._lora_1pass is not None:
+                self._lora_1pass.apply_wqa_wkv(
+                    hidden_states, qr_kv, self.q_lora_rank
+                )
             front = self._front(qr_kv, positions)
             if front is None:
                 if getattr(self, "n_local_heads", 1) > 0:
@@ -1788,7 +1801,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
             q = None
         elif self.n_local_heads > 0:
             with kernels.mxfp8_inputs(q_cast):
-                q = self.wq_b(qr).view(rows, self.n_local_heads, 512)
+                q = self._wq_b_project(qr, rows)
         else:
             q = torch.empty((rows, 0, 512), dtype=qr.dtype, device=qr.device)
         if not defer_q:
@@ -2373,7 +2386,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                 qr, q_cast = deferred_q
                 deferred_q = None
                 with kernels.mxfp8_inputs(q_cast):
-                    q = self.wq_b(qr).view(rows, self.n_local_heads, 512)
+                    q = self._wq_b_project(qr, rows)
                 del qr, q_cast
                 self._issue_wo_prefetch(rows, after="q-b")
                 q = self._rope(q, positions, "q")
@@ -2392,7 +2405,7 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
             qr, q_cast = deferred_q
             deferred_q = None
             with kernels.mxfp8_inputs(q_cast):
-                q = self.wq_b(qr).view(rows, self.n_local_heads, 512)
+                q = self._wq_b_project(qr, rows)
             del qr, q_cast
             self._issue_wo_prefetch(rows, after="q-b")
             q = self._rope(q, positions, "q")
@@ -2828,6 +2841,13 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
         if enable_sp is not None:
             enable_sp(self._sp_wo_rank_groups())
 
+    def _wq_b_project(self, qr, rows: int):
+        q_proj = self.wq_b(qr)
+        lora = self._lora_1pass
+        if lora is not None:
+            lora.apply_wq_b(qr, q_proj)
+        return q_proj.view(rows, self.n_local_heads, 512)
+
     def _o_proj(self, o, sp_rows=None):
         """The TileLang WO projection of WO-A's input ``o``, which the attention
         kernels store already rotated back and through ``act_quant``.
@@ -2861,7 +2881,11 @@ class DeepseekV4Attention(nn.Module, AttentionLayerBase):
                 then=then,
             )
         local = torch.empty((rows, hidden), dtype=torch.bfloat16, device=o.device)
-        self._wo_projection_weights(o, local)
+        lora = self._lora_1pass
+        if lora is not None and lora.has_active_wo_b():
+            self._wo_projection_weights.project_with_lora(o, local, lora)
+        else:
+            self._wo_projection_weights(o, local)
         l2_prefetch.issue(self._l2pf_ffn, rows)
         if get_tensor_model_parallel_world_size() > 1:
             local = get_tp_group().all_reduce(local)

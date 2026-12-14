@@ -524,6 +524,49 @@ def glp_problems(cluster: dict) -> list[str]:
     return problems
 
 
+def lora_1pass_problems(cluster: dict) -> list[str]:
+    """Validate ``cluster['lora_1pass']``: served names after stock, well-formed fields,
+    ``--additional-config`` rendering, and no raw ``VLLM_DS41_LORA_1PASS`` env variable."""
+    block = cluster.get("lora_1pass")
+    environment = cluster.get("environment", {})
+    problems: list[str] = []
+    if cluster_recipe.LORA_1PASS_ENV in environment:
+        problems.append(
+            f"{cluster_recipe.LORA_1PASS_ENV} set in environment; configure 1-pass adapters "
+            "with a typed lora_1pass block instead"
+        )
+    if not block:
+        return problems
+    try:
+        rendered_specs, _, expected_names = cluster_recipe._validate_and_resolve_lora_1pass(cluster)
+    except SystemExit as exc:
+        problems.append(str(exc))
+        return problems
+
+    names = served_model_names(cluster)
+    for name in expected_names:
+        if names.count(name) != 1 or names.index(name) == 0:
+            problems.append(
+                f"lora_1pass served_model_name {name!r} must be served once, after the stock name "
+                f"(--served-model-name {' '.join(names)})"
+            )
+    args = cluster.get("serve_args", [])
+    if "--additional-config" not in args:
+        problems.append("lora_1pass requires --additional-config in serve_args")
+    else:
+        at = args.index("--additional-config") + 1
+        try:
+            payload = json.loads(args[at]) if at < len(args) else {}
+        except ValueError:
+            payload = {}
+        actual_lora = payload.get("lora_1pass") if isinstance(payload, dict) else None
+        if actual_lora != {"adapters": rendered_specs}:
+            problems.append(
+                "lora_1pass in --additional-config disagrees with the profile's lora_1pass block"
+            )
+    return problems
+
+
 # The profile image's own GLP reader (vllm/models/deepseek_v4_1/glp.py: "Check a GLP file
 # against this runtime's reader without serving"), run against the file mounted where the
 # engine reads it. The engine reads the file while it builds the model, so a vector its
