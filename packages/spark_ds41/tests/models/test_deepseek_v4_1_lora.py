@@ -334,7 +334,9 @@ def test_fail_closed_validation_errors(tmp_path):
 
 @pytest.mark.parametrize("tp_size", [1, 2, 3, 4])
 def test_tp_sharding_pp_slicing_rank_padding_and_checkpoint_release(tmp_path, tp_size):
-    # Use r=8 (non-16 multiple) to verify automatic zero-padding to r=16 for MMA.
+    # Use r=8 (non-16 multiple) to verify automatic zero-padding to r=16 for MMA,
+    # and inter=384 (lcm(1,2,3,4)*32) so local_inter = inter // tp_size satisfies
+    # MXFP8 32-element block divisibility across all tp_size in 1..4.
     adapter_dir = _write_peft_dir(
         tmp_path / f"tp{tp_size}",
         rank=8,
@@ -346,7 +348,7 @@ def test_tp_sharding_pp_slicing_rank_padding_and_checkpoint_release(tmp_path, tp
         head_dim=32,
         n_groups=8,
         o_lora_rank=32,
-        inter=192,
+        inter=384,
         layers=(0, 2),
     )
     bundle = lora_mod.load_lora_bundle(adapter_dir, expected_hidden_size=128, num_layers=4)
@@ -365,7 +367,7 @@ def test_tp_sharding_pp_slicing_rank_padding_and_checkpoint_release(tmp_path, tp
                     heads_per_group=2,
                     head_dim=32,
                     o_lora_rank=32,
-                    inter=192,
+                    inter=384,
                     tp_rank=tp_rank,
                     tp_size=tp_size,
                     padded_groups=padded_groups,
